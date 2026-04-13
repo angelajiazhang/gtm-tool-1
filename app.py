@@ -26,6 +26,7 @@ from database import (
     get_contacts,
     get_drafts,
     init_db,
+    migrate_db,
     save_contact,
     save_draft,
     save_research,
@@ -97,6 +98,7 @@ NEXT_TOUCH_LABELS = {
 
 if "db_ready" not in st.session_state:
     init_db()
+    migrate_db()
     seed_companies()
     st.session_state.db_ready = True
 

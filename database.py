@@ -91,6 +91,24 @@ def init_db():
     conn.close()
 
 
+def migrate_db():
+    """Ensure all tables exist — safe to run on any existing database."""
+    conn = get_conn()
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS signals (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            company_id INTEGER,
+            title      TEXT,
+            content    TEXT,
+            source     TEXT,
+            date       TEXT DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (company_id) REFERENCES companies(id)
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+
 def seed_companies():
     """Populate companies and pipeline tables from F500_TARGETS on first run."""
     conn = get_conn()
