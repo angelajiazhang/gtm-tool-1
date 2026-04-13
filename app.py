@@ -15,19 +15,21 @@ import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 
-from agent import research_company
+from agent import find_contact, research_company
 from database import (
     add_activity,
     get_all_companies,
     get_company_activity,
     get_company_detail,
     get_company_drafts,
+    get_company_signals,
     get_contacts,
     get_drafts,
     init_db,
     save_contact,
     save_draft,
     save_research,
+    save_signals,
     seed_companies,
     update_draft_status,
     update_notes,
@@ -47,16 +49,6 @@ st.set_page_config(
 st.markdown("""
 <style>
     .block-container { padding-top: 1.5rem; }
-    .draft-box {
-        background: #f7f8fa;
-        border: 1px solid #e0e0e0;
-        border-radius: 8px;
-        padding: 1rem 1.25rem;
-        font-family: Georgia, serif;
-        font-size: 0.95rem;
-        line-height: 1.7;
-        white-space: pre-wrap;
-    }
     .section-label {
         font-size: 0.75rem;
         font-weight: 600;
@@ -64,6 +56,13 @@ st.markdown("""
         letter-spacing: 0.08em;
         color: #888;
         margin-bottom: 0.25rem;
+    }
+    .source-card {
+        border: 1px solid #e0e0e0;
+        border-radius: 6px;
+        padding: 0.6rem 0.9rem;
+        margin-bottom: 0.5rem;
+        font-size: 0.88rem;
     }
 </style>
 """, unsafe_allow_html=True)
@@ -101,7 +100,7 @@ if "db_ready" not in st.session_state:
     seed_companies()
     st.session_state.db_ready = True
 
-# ── API key helper ────────────────────────────────────────────────────────────
+# ── Helpers ───────────────────────────────────────────────────────────────────
 
 def get_api_key() -> str:
     key = os.getenv("ANTHROPIC_API_KEY", "")
@@ -109,6 +108,47 @@ def get_api_key() -> str:
         st.error("API key not found. Open the .env file and paste your key.")
         st.stop()
     return key.strip()
+
+
+def get_apollo_key() -> str:
+    return os.getenv("APOLLO_API_KEY", "").strip()
+
+
+def show_draft(draft: dict, key_prefix: str, show_actions: bool = True):
+    """Render a single email draft with subject, body (readable), and action buttons."""
+    st.markdown(f"**To:** {draft.get('persona', '—')} at **{draft.get('company_name', '')}**")
+    st.markdown(f"**Subject:** {draft['email_subject']}")
+    st.markdown("**Email body:**")
+    st.text_area(
+        label="email_body",
+        value=draft["email_body"],
+        height=220,
+        disabled=True,
+        label_visibility="collapsed",
+        key=f"{key_prefix}_body_{draft['id']}",
+    )
+    nt = NEXT_TOUCH_LABELS.get(draft.get("next_touch"), draft.get("next_touch", "—"))
+    st.markdown(f"**Recommended next touch:** {nt}")
+    if draft.get("next_touch_rationale"):
+        st.caption(draft["next_touch_rationale"])
+
+    if show_actions and draft.get("status") == "pending_review":
+        col1, col2 = st.columns(2)
+        with col1:
+            if st.button("Mark as Sent", key=f"{key_prefix}_sent_{draft['id']}", type="primary"):
+                update_draft_status(draft["id"], "sent")
+                update_pipeline(
+                    draft["company_id"],
+                    status="outreach_sent",
+                    last_touch_date=datetime.now().strftime("%Y-%m-%d"),
+                )
+                add_activity(draft["company_id"], "Outreach Sent", draft["email_subject"])
+                st.success("Marked as sent.")
+                st.rerun()
+        with col2:
+            if st.button("Archive", key=f"{key_prefix}_arch_{draft['id']}"):
+                update_draft_status(draft["id"], "archived")
+                st.rerun()
 
 # ── Sidebar navigation ────────────────────────────────────────────────────────
 
@@ -195,10 +235,8 @@ if page == "Dashboard":
             st.info("Nothing needs immediate attention.")
         else:
             h1, h2, h3, h4 = st.columns([3, 2, 2, 1])
-            h1.markdown("**Company**")
-            h2.markdown("**Industry**")
-            h3.markdown("**Status**")
-            h4.markdown("**Priority**")
+            h1.markdown("**Company**"); h2.markdown("**Industry**")
+            h3.markdown("**Status**"); h4.markdown("**Priority**")
             st.markdown("---")
             for _, row in attention.iterrows():
                 c1, c2, c3, c4 = st.columns([3, 2, 2, 1])
@@ -260,11 +298,10 @@ elif page == "Pipeline":
         company_id = int(row["id"])
         detail = get_company_detail(company_id)
 
-        tab_overview, tab_drafts, tab_contacts, tab_activity = st.tabs(
-            ["Overview", "Drafts", "Contacts", "Activity"]
-        )
+        tabs = st.tabs(["Overview", "Research Sources", "Drafts", "Contacts", "Activity"])
+        tab_overview, tab_sources, tab_drafts, tab_contacts, tab_activity = tabs
 
-        # Overview
+        # ── Overview ──────────────────────────────────────────────────────────
         with tab_overview:
             left_col, right_col = st.columns(2)
 
@@ -315,11 +352,7 @@ elif page == "Pipeline":
                         priority=new_priority,
                         next_action=new_next_action,
                     )
-                    add_activity(
-                        company_id,
-                        "Status Updated",
-                        f"Status → {STATUS_LABELS[new_status]}",
-                    )
+                    add_activity(company_id, "Status Updated", f"Status → {STATUS_LABELS[new_status]}")
                     st.success("Saved.")
                     st.rerun()
 
@@ -336,46 +369,42 @@ elif page == "Pipeline":
                     update_notes(company_id, new_notes)
                     st.success("Notes saved.")
 
-        # Drafts
+        # ── Research Sources ──────────────────────────────────────────────────
+        with tab_sources:
+            signals = get_company_signals(company_id)
+            if not signals:
+                st.info("No research sources yet. Run research on this company to see what the agent read.")
+            else:
+                st.markdown(f"**{len(signals)} sources** read during last research run")
+                st.markdown("---")
+                for sig in signals:
+                    title = sig.get("title", "Untitled")
+                    url = sig.get("source", "")
+                    snippet = sig.get("content", "")
+                    date = sig.get("date", "")[:10] if sig.get("date") else ""
+
+                    st.markdown(f"**{title}**")
+                    if url:
+                        st.markdown(f"[{url}]({url})")
+                    if snippet:
+                        st.caption(snippet)
+                    if date:
+                        st.caption(f"Saved: {date}")
+                    st.markdown("---")
+
+        # ── Drafts ────────────────────────────────────────────────────────────
         with tab_drafts:
             company_drafts = get_company_drafts(company_id)
             if not company_drafts:
                 st.info("No drafts yet. Go to Research to generate one.")
             else:
                 for draft in company_drafts:
+                    draft["company_name"] = selected_name
                     label = f"{draft['email_subject']}  ({draft['status'].replace('_', ' ').title()})"
                     with st.expander(label, expanded=(draft["status"] == "pending_review")):
-                        st.markdown(f"**Subject:** {draft['email_subject']}")
-                        st.markdown(f"**To:** {draft.get('persona', '—')}")
-                        st.markdown("**Email:**")
-                        st.markdown(
-                            f'<div class="draft-box">{draft["email_body"]}</div>',
-                            unsafe_allow_html=True,
-                        )
-                        nt = NEXT_TOUCH_LABELS.get(draft.get("next_touch"), draft.get("next_touch", ""))
-                        st.markdown(f"**Recommended next touch:** {nt}")
-                        if draft.get("next_touch_rationale"):
-                            st.caption(draft["next_touch_rationale"])
+                        show_draft(draft, key_prefix=f"pipeline_{company_id}")
 
-                        if draft["status"] == "pending_review":
-                            btn1, btn2 = st.columns(2)
-                            with btn1:
-                                if st.button("Mark as Sent", key=f"sent_{draft['id']}"):
-                                    update_draft_status(draft["id"], "sent")
-                                    update_pipeline(
-                                        company_id,
-                                        status="outreach_sent",
-                                        last_touch_date=datetime.now().strftime("%Y-%m-%d"),
-                                    )
-                                    add_activity(company_id, "Outreach Sent", draft["email_subject"])
-                                    st.success("Marked as sent.")
-                                    st.rerun()
-                            with btn2:
-                                if st.button("Archive", key=f"arch_{draft['id']}"):
-                                    update_draft_status(draft["id"], "archived")
-                                    st.rerun()
-
-        # Contacts
+        # ── Contacts ──────────────────────────────────────────────────────────
         with tab_contacts:
             contacts = get_contacts(company_id)
             if contacts:
@@ -384,14 +413,73 @@ elif page == "Pipeline":
                     if contact.get("email"):
                         st.markdown(f"Email: {contact['email']}")
                     if contact.get("linkedin"):
-                        st.markdown(f"LinkedIn: {contact['linkedin']}")
+                        st.markdown(f"LinkedIn: [{contact['linkedin']}]({contact['linkedin']})")
                     if contact.get("notes"):
                         st.caption(contact["notes"])
                     st.markdown("---")
             else:
-                st.info("No contacts added yet.")
+                st.info("No contacts saved yet.")
 
-            with st.expander("Add a contact"):
+            st.markdown("---")
+
+            # AI contact finder
+            target_persona = detail.get("target_persona", "")
+            st.markdown("**Find Contact with AI**")
+            if not target_persona:
+                st.warning("Run research on this company first to identify the target persona.")
+            else:
+                st.caption(f"Will search for: {target_persona} at {selected_name}")
+                apollo_note = " (Apollo key detected)" if get_apollo_key() else " (using web search — add APOLLO_API_KEY to .env for better results)"
+                st.caption(f"Source{apollo_note}")
+
+                if st.button("Find Contact", key=f"find_contact_{company_id}"):
+                    api_key = get_api_key()
+                    with st.spinner(f"Searching for {target_persona} at {selected_name}..."):
+                        result = find_contact(
+                            company_name=selected_name,
+                            target_persona=target_persona,
+                            api_key=api_key,
+                            apollo_key=get_apollo_key(),
+                        )
+                    st.session_state[f"found_contact_{company_id}"] = result
+
+            if f"found_contact_{company_id}" in st.session_state:
+                found = st.session_state[f"found_contact_{company_id}"]
+                st.markdown("**Result:**")
+                name = found.get("name") or "Not found"
+                title = found.get("title") or "—"
+                linkedin = found.get("linkedin_url") or ""
+                email = found.get("email") or ""
+                confidence = found.get("confidence", "")
+                notes = found.get("notes", "")
+                source = found.get("source", "")
+
+                st.markdown(f"**Name:** {name}")
+                st.markdown(f"**Title:** {title}")
+                if linkedin:
+                    st.markdown(f"**LinkedIn:** [{linkedin}]({linkedin})")
+                if email:
+                    st.markdown(f"**Email:** {email}")
+                st.caption(f"Confidence: {confidence} · Source: {source}")
+                if notes:
+                    st.caption(notes)
+
+                if name and name != "Not found":
+                    if st.button("Save this Contact", key=f"save_found_{company_id}"):
+                        save_contact(company_id, {
+                            "name": name,
+                            "title": title,
+                            "email": email,
+                            "linkedin": linkedin,
+                            "notes": f"Found via AI ({source}). Confidence: {confidence}. {notes}",
+                        })
+                        add_activity(company_id, "Contact Added", f"{name} ({title}) via AI search")
+                        del st.session_state[f"found_contact_{company_id}"]
+                        st.success("Contact saved.")
+                        st.rerun()
+
+            st.markdown("---")
+            with st.expander("Add a contact manually"):
                 c_name     = st.text_input("Name",         key=f"cn_{company_id}")
                 c_title    = st.text_input("Title",        key=f"ct_{company_id}")
                 c_email    = st.text_input("Email",        key=f"ce_{company_id}")
@@ -409,7 +497,7 @@ elif page == "Pipeline":
                     else:
                         st.warning("Name is required.")
 
-        # Activity
+        # ── Activity ──────────────────────────────────────────────────────────
         with tab_activity:
             activity = get_company_activity(company_id)
             if activity:
@@ -426,7 +514,7 @@ elif page == "Pipeline":
 
 elif page == "Research":
     st.title("Research Agent")
-    st.caption("Select companies and run the AI to surface use cases, personas, and draft outbound emails.")
+    st.caption("Select companies and run the AI to surface use cases, personas, sources, and draft outbound emails.")
     st.markdown("---")
 
     api_key = get_api_key()
@@ -459,6 +547,7 @@ elif page == "Research":
     with right:
         st.markdown("**What the agent does:**")
         st.markdown("- Searches recent news and AI signals")
+        st.markdown("- Saves sources with links for your review")
         st.markdown("- Maps company to a use case")
         st.markdown("- Identifies the right persona")
         st.markdown("- Writes a personalized email")
@@ -485,6 +574,7 @@ elif page == "Research":
 
                 try:
                     result = research_company(name, industry, api_key)
+                    save_signals(company_id, result.get("sources", []))
                     save_research(company_id, result)
                     save_draft(company_id, {
                         "email_subject":        result.get("email_subject", ""),
@@ -504,10 +594,26 @@ elif page == "Research":
                             st.markdown(f"**Why now:** {result.get('why_now', '')}")
                             st.markdown(f"**Priority:** {result.get('priority_score', 3)} / 5")
                             st.markdown(f"**Next touch:** {NEXT_TOUCH_LABELS.get(result.get('next_touch'), result.get('next_touch', ''))}")
+
+                            sources = result.get("sources", [])
+                            if sources:
+                                st.markdown(f"**Sources read ({len(sources)}):**")
+                                for src in sources:
+                                    url = src.get("url", "")
+                                    title = src.get("title", "")
+                                    if url:
+                                        st.markdown(f"- [{title}]({url})")
+                                    else:
+                                        st.markdown(f"- {title}")
+
                             st.markdown("**Draft email:**")
-                            st.markdown(
-                                f'<div class="draft-box"><strong>{result.get("email_subject","")}</strong>\n\n{result.get("email_body","")}</div>',
-                                unsafe_allow_html=True,
+                            st.text_area(
+                                label="draft",
+                                value=f"Subject: {result.get('email_subject','')}\n\n{result.get('email_body','')}",
+                                height=220,
+                                disabled=True,
+                                label_visibility="collapsed",
+                                key=f"research_draft_{company_id}_{i}",
                             )
 
                 except Exception as exc:
@@ -517,7 +623,7 @@ elif page == "Research":
 
                 progress.progress((i + 1) / len(selected))
 
-            status_txt.text("Done. Go to Drafts to review and approve emails.")
+            status_txt.text("Done. Go to Drafts to review and approve emails, or Pipeline → Research Sources to verify what was read.")
 
 # ══════════════════════════════════════════════════════════════════════════════
 # DRAFTS
@@ -539,40 +645,4 @@ elif page == "Drafts":
         for draft in drafts:
             header = f"{draft['company_name']}  —  {draft['email_subject']}"
             with st.expander(header, expanded=True):
-                left_col, right_col = st.columns([3, 1])
-
-                with left_col:
-                    st.markdown(f"**To:** {draft.get('persona', '—')} at **{draft['company_name']}**")
-                    st.markdown(f"**Subject:** {draft['email_subject']}")
-                    st.markdown("**Email body:**")
-                    st.markdown(
-                        f'<div class="draft-box">{draft["email_body"]}</div>',
-                        unsafe_allow_html=True,
-                    )
-
-                with right_col:
-                    st.markdown("**Recommended next touch:**")
-                    nt = NEXT_TOUCH_LABELS.get(draft.get("next_touch"), draft.get("next_touch", "—"))
-                    st.info(nt)
-                    if draft.get("next_touch_rationale"):
-                        st.caption(draft["next_touch_rationale"])
-
-                    st.markdown("---")
-                    if st.button("Mark as Sent", key=f"ds_{draft['id']}", type="primary"):
-                        update_draft_status(draft["id"], "sent")
-                        update_pipeline(
-                            draft["company_id"],
-                            status="outreach_sent",
-                            last_touch_date=datetime.now().strftime("%Y-%m-%d"),
-                        )
-                        add_activity(
-                            draft["company_id"],
-                            "Outreach Sent",
-                            draft["email_subject"],
-                        )
-                        st.success("Marked as sent.")
-                        st.rerun()
-
-                    if st.button("Archive", key=f"da_{draft['id']}"):
-                        update_draft_status(draft["id"], "archived")
-                        st.rerun()
+                show_draft(draft, key_prefix="drafts_page")

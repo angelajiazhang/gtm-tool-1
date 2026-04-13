@@ -194,6 +194,43 @@ def get_company_drafts(company_id: int) -> list:
     return [dict(r) for r in rows]
 
 
+def get_company_signals(company_id: int) -> list:
+    conn = get_conn()
+    rows = conn.execute(
+        """
+        SELECT title, content, source, date
+        FROM signals
+        WHERE company_id = ?
+        ORDER BY date DESC
+        LIMIT 15
+        """,
+        (company_id,),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def save_signals(company_id: int, sources: list):
+    """Store research sources (article URLs + snippets) as signals. Replaces prior signals."""
+    if not sources:
+        return
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("DELETE FROM signals WHERE company_id = ?", (company_id,))
+    for src in sources:
+        c.execute(
+            "INSERT INTO signals (company_id, title, content, source) VALUES (?, ?, ?, ?)",
+            (
+                company_id,
+                src.get("title", ""),
+                src.get("snippet", ""),
+                src.get("url", ""),
+            ),
+        )
+    conn.commit()
+    conn.close()
+
+
 def get_company_activity(company_id: int) -> list:
     conn = get_conn()
     rows = conn.execute(
